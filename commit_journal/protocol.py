@@ -71,18 +71,38 @@ class Service:
         self.pending = 0
         self.connections = set()
         self.failure = None
+        # Append jobs waiting in the FIFO queue, keyed by transaction ID.
+        # A cancel admitted while an append is queued marks its token so the
+        # append is refused when the worker reaches it, without touching an
+        # append whose execution has already begun.
+        self.queued_appends = {}
+        self.superseded = set()
+        self.counter = 0
 
     async def work(self):
         while True:
             job = await self.queue.get()
             if job is None:
                 return
-            future, operation, args = job
+            future, kind, token, operation, args = job
             try:
                 if self.stop.is_set():
                     raise Rejected('service is stopping')
-                seq = await asyncio.to_thread(operation, *args)
-                result = {'ok': True, 'sequence': seq}
+                if kind == 'append':
+                    waiting = self.queued_appends.get(args[0])
+                    if waiting is not None:
+                        waiting.discard(token)
+                        if not waiting:
+                            del self.queued_appends[args[0]]
+                    if token in self.superseded:
+                        self.superseded.discard(token)
+                        raise Rejected(
+                            'transaction ID was canceled before the append executed')
+                outcome = await asyncio.to_thread(operation, *args)
+                if kind == 'cancel':
+                    result = {'ok': True, 'canceled': outcome}
+                else:
+                    result = {'ok': True, 'sequence': outcome}
             except Rejected as exc:
                 result = reject(str(exc))
             except (OSError, Corruption) as exc:
@@ -94,13 +114,30 @@ class Service:
             if not future.done():
                 future.set_result(result)
 
-    async def write(self, operation, *args):
+    async def _submit(self, kind, operation, *args):
         if self.pending >= MAX_PENDING:
             return reject('write queue is full')
         future = asyncio.get_running_loop().create_future()
         self.pending += 1
-        self.queue.put_nowait((future, operation, args))
+        token = None
+        if kind == 'append':
+            self.counter += 1
+            token = self.counter
+            self.queued_appends.setdefault(args[0], set()).add(token)
+        elif kind == 'cancel':
+            for waiting in self.queued_appends.get(args[0], ()):
+                self.superseded.add(waiting)
+        self.queue.put_nowait((future, kind, token, operation, args))
         return await future
+
+    async def write(self, operation, *args):
+        return await self._submit('write', operation, *args)
+
+    async def append_write(self, txid, records):
+        return await self._submit('append', self.journal.append, txid, records)
+
+    async def cancel_write(self, txid):
+        return await self._submit('cancel', self.journal.cancel, txid)
 
     @staticmethod
     async def send(writer, response):
@@ -120,7 +157,16 @@ class Service:
                 key = txid.encode('utf-8')
             except ValueError as exc:
                 raise Rejected('invalid UTF-8 ID or base64 record') from exc
-            return await self.write(self.journal.append, key, records)
+            return await self.append_write(key, records)
+        if op == 'cancel':
+            txid = request.get('id')
+            if not isinstance(txid, str) or not txid:
+                raise Rejected('expected a nonempty string ID')
+            try:
+                key = txid.encode('utf-8')
+            except UnicodeEncodeError as exc:
+                raise Rejected('invalid UTF-8 ID') from exc
+            return await self.cancel_write(key)
         if op == 'checkpoint':
             return await self.write(self.journal.checkpoint)
         if op == 'status':

@@ -99,6 +99,7 @@ class Journal:
         self.segment_target = segment_target
         self.barrier = barrier
         self.index = {}
+        self.canceled = set()
         self.directory.mkdir(exist_ok=True)
         self.lock = (self.directory / 'lock').open('a+b')
         try:
@@ -151,7 +152,8 @@ class Journal:
             match = SEGMENT_NAME.fullmatch(name)
             if match:
                 segments[int(match[1])] = path
-            elif name not in {'lock', 'commit', 'commit.tmp', 'checkpoint', 'checkpoint.tmp'}:
+            elif name not in {'lock', 'commit', 'commit.tmp', 'checkpoint', 'checkpoint.tmp',
+                              'cancel', 'cancel.tmp'}:
                 raise Corruption(f'{path}: unexpected directory entry')
         if 'commit' not in files:
             if segments or 'checkpoint' in files or 'checkpoint.tmp' in files:
@@ -191,6 +193,10 @@ class Journal:
             raise Corruption(f'{self.directory}/commit: boundary disagrees with committed frames')
         if checkpoint:
             self.checkpoint_sequence = checkpoint[0]
+        if 'cancel' in files:
+            self.canceled = self._load_cancel()
+            if self.canceled.intersection(self.index):
+                raise Corruption(f'{self.directory}/cancel: canceled ID was committed')
         for number in range(1, active + 1):
             self.used += end if number == active else segments[number].stat().st_size
         if active and segments[active].stat().st_size > end:
@@ -198,7 +204,8 @@ class Journal:
                 stream.truncate(end)
                 os.fsync(stream.fileno())
         removed = False
-        for path in (segments.get(active + 1), files.get('commit.tmp'), files.get('checkpoint.tmp')):
+        for path in (segments.get(active + 1), files.get('commit.tmp'), files.get('checkpoint.tmp'),
+                     files.get('cancel.tmp')):
             if path is not None:
                 path.unlink()
                 removed = True
@@ -240,7 +247,11 @@ class Journal:
                 yield seq, txid.decode('utf-8'), records
 
     def append(self, txid, records):
+        if isinstance(txid, bytearray):
+            txid = bytes(txid)
         payload = encode_transaction(txid, records)
+        if txid in self.canceled:
+            raise Rejected('transaction ID was canceled and can never be appended')
         prior = self.index.get(txid)
         if prior:
             seq, segment, offset = prior
@@ -286,6 +297,61 @@ class Journal:
         self.boundary = (seq, segment, end)
         self._update_status()
         return seq
+
+    @staticmethod
+    def _cancel_payload(canceled):
+        payload = bytearray(U32.pack(len(canceled)))
+        for txid in sorted(canceled):
+            payload.extend(U32.pack(len(txid)))
+            payload.extend(txid)
+        return bytes(payload)
+
+    def _load_cancel(self):
+        path = self.directory / 'cancel'
+        size = path.stat().st_size
+        self.used += size
+        _, payload = self._metadata('cancel', b'CNCL', CAPACITY)
+        try:
+            count, = U32.unpack_from(payload, 0)
+            offset = U32.size
+            entries = set()
+            for _ in range(count):
+                length, = U32.unpack_from(payload, offset)
+                offset += U32.size
+                txid = payload[offset:offset + length]
+                offset += length
+                if not length or len(txid) != length or txid in entries:
+                    raise ValueError
+                txid.decode('utf-8')
+                entries.add(txid)
+            if offset != len(payload):
+                raise ValueError
+            return entries
+        except (ValueError, UnicodeDecodeError, struct.error) as exc:
+            raise Corruption(f'{path}: invalid cancel index') from exc
+
+    def cancel(self, txid):
+        if not isinstance(txid, (bytes, bytearray)) or not txid:
+            raise Rejected('cancel requires a nonempty transaction ID')
+        txid = bytes(txid)
+        if txid in self.canceled:
+            return True
+        if txid in self.index:
+            raise Rejected('transaction ID already committed, cancel refused')
+        entries = self.canceled | {txid}
+        payload = self._cancel_payload(entries)
+        metadata = seal(b'CNCL', 0, payload)
+        if self.used + len(metadata) > CAPACITY:
+            raise Rejected('journal capacity of 128 MiB reached')
+        if self.barrier:
+            self.barrier('cancel-before-publish', 0)
+        self._publish('cancel', metadata)
+        if self.barrier:
+            self.barrier('cancel-after-publish', 0)
+        previous = (self.directory / 'cancel').stat().st_size if self.canceled else 0
+        self.used += len(metadata) - previous
+        self.canceled = entries
+        return True
 
     def _load_checkpoint(self):
         sequence, payload = self._metadata('checkpoint', b'CKPT', CAPACITY)

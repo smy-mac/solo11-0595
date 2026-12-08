@@ -75,7 +75,7 @@ def main():
     endpoint.add_argument('--port', type=int)
     endpoint.add_argument('--pipe-fds', type=pipe_fds, action='append')
     server.add_argument('--segment-target', type=int, default=65536)
-    for op in ('append', 'replay', 'checkpoint', 'status'):
+    for op in ('append', 'replay', 'checkpoint', 'status', 'cancel'):
         client = sub.add_parser(op)
         endpoint = client.add_mutually_exclusive_group(required=True)
         endpoint.add_argument('--port', type=int)
@@ -83,6 +83,8 @@ def main():
         if op == 'append':
             client.add_argument('--id', required=True)
             client.add_argument('files', nargs='+', type=Path)
+        if op == 'cancel':
+            client.add_argument('--id', required=True)
         if op == 'replay':
             client.add_argument('--from', dest='first', type=int, default=1)
     args = parser.parse_args()
@@ -109,6 +111,8 @@ def main():
                     raise JournalError('record files exceed 64 KiB')
                 records.append(data)
             request = append_request(args.id, records)
+        elif args.op == 'cancel':
+            request = {'op': 'cancel', 'id': args.id}
         elif args.op == 'replay':
             request['from'] = args.first
         address = PipeConnection(*args.pipe_fds) if args.pipe_fds else args.port
