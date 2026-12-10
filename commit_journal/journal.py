@@ -147,14 +147,16 @@ class Journal:
     def _recover(self):
         files = {path.name: path for path in self.directory.iterdir()}
         segments = {}
+        metadata = {'lock', 'commit', 'commit.tmp', 'checkpoint', 'checkpoint.tmp',
+                    'consumers', 'consumers.tmp'}
         for name, path in files.items():
             match = SEGMENT_NAME.fullmatch(name)
             if match:
                 segments[int(match[1])] = path
-            elif name not in {'lock', 'commit', 'commit.tmp', 'checkpoint', 'checkpoint.tmp'}:
+            elif name not in metadata:
                 raise Corruption(f'{path}: unexpected directory entry')
         if 'commit' not in files:
-            if segments or 'checkpoint' in files or 'checkpoint.tmp' in files:
+            if segments or {'checkpoint', 'checkpoint.tmp', 'consumers', 'consumers.tmp'} & files.keys():
                 raise Corruption(f'{self.directory}/commit: missing durable boundary')
             if 'commit.tmp' in files:
                 files.pop('commit.tmp').unlink()
@@ -175,6 +177,11 @@ class Journal:
         self.boundary = (sequence, active, end)
         self.used = (self.directory / 'commit').stat().st_size
         self.checkpoint_sequence = 0
+        self.consumers_confirmed = {}
+        self.consumers_size = 0
+        self.consumer_generation = 0
+        if 'consumers' in files:
+            self.consumer_generation, self.consumers_confirmed = self._load_consumers()
         checkpoint = self._load_checkpoint() if 'checkpoint' in files else None
         last = (0, 0, 0)
         for seq, segment, start, stop, txid, _ in self._scan(self.boundary):
@@ -198,7 +205,8 @@ class Journal:
                 stream.truncate(end)
                 os.fsync(stream.fileno())
         removed = False
-        for path in (segments.get(active + 1), files.get('commit.tmp'), files.get('checkpoint.tmp')):
+        for path in (segments.get(active + 1), files.get('commit.tmp'),
+                     files.get('checkpoint.tmp'), files.get('consumers.tmp')):
             if path is not None:
                 path.unlink()
                 removed = True
@@ -329,4 +337,62 @@ class Journal:
         self.used += size - old_size
         self.checkpoint_sequence = sequence
         self._update_status()
+        return sequence
+
+    def _load_consumers(self):
+        sequence, payload = self._metadata('consumers', b'CONS', OVERHEAD + MAX_REQUEST)
+        path = self.directory / 'consumers'
+        size = path.stat().st_size
+        try:
+            count, = U32.unpack_from(payload)
+            offset = U32.size
+            entries = {}
+            for _ in range(count):
+                name_size, = U32.unpack_from(payload, offset)
+                offset += U32.size
+                name = payload[offset:offset + name_size]
+                if not name_size or len(name) != name_size or name in entries:
+                    raise ValueError
+                name.decode('utf-8')
+                offset += name_size
+                confirmed, = U64.unpack_from(payload, offset)
+                offset += U64.size
+                if not 1 <= confirmed <= self.boundary[0]:
+                    raise ValueError
+                entries[name] = confirmed
+            if offset != len(payload):
+                raise ValueError
+        except (ValueError, struct.error) as exc:
+            raise Corruption(f'{path}: invalid consumer registry') from exc
+        self.used += size
+        self.consumers_size = size
+        return sequence, entries
+
+    def confirm(self, name, sequence):
+        if not name:
+            raise Rejected('provide a nonempty consumer name')
+        current = self.consumers_confirmed.get(name, 0)
+        if sequence <= current:
+            return current
+        if sequence > self.boundary[0]:
+            raise Rejected('confirmation exceeds the committed prefix')
+        entries = dict(self.consumers_confirmed)
+        entries[name] = sequence
+        payload = U32.pack(len(entries)) + b''.join(
+            U32.pack(len(key)) + key + U64.pack(value)
+            for key, value in sorted(entries.items()))
+        if len(payload) > MAX_REQUEST:
+            raise Rejected('consumer registry exceeds 64 KiB')
+        data = seal(b'CONS', self.consumer_generation + 1, payload)
+        if self.used + len(data) - self.consumers_size > CAPACITY:
+            raise Rejected('journal capacity of 128 MiB reached')
+        if self.barrier:
+            self.barrier('before-archive-publish', sequence)
+        self._publish('consumers', data)
+        if self.barrier:
+            self.barrier('after-archive-publish', sequence)
+        self.used += len(data) - self.consumers_size
+        self.consumers_size = len(data)
+        self.consumers_confirmed = entries
+        self.consumer_generation += 1
         return sequence

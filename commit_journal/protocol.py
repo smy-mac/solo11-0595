@@ -63,6 +63,19 @@ def append_request(txid, records):
             'records': [base64.b64encode(record).decode('ascii') for record in records]}
 
 
+class ConsumerSession:
+    """In-memory state of one named consumption session.
+
+    Owned by a single connection. `delivered` is the highest sequence this
+    session has been sent; it starts at the durable confirmed position, so a
+    duplicate confirmation within the already-confirmed prefix stays a no-op.
+    """
+
+    def __init__(self, owner, delivered):
+        self.owner = owner
+        self.delivered = delivered
+
+
 class Service:
     def __init__(self, journal, stop):
         self.journal = journal
@@ -70,6 +83,7 @@ class Service:
         self.queue = asyncio.Queue(MAX_PENDING)
         self.pending = 0
         self.connections = set()
+        self.sessions = {}
         self.failure = None
 
     async def work(self):
@@ -107,6 +121,38 @@ class Service:
         writer.write(encode(response))
         await asyncio.wait_for(writer.drain(), 10)
 
+    @staticmethod
+    def consumer_name(request):
+        name = request.get('name')
+        if not isinstance(name, str) or not name:
+            raise Rejected('expected a nonempty string consumer name')
+        try:
+            return name.encode('utf-8')
+        except ValueError as exc:
+            raise Rejected('invalid UTF-8 consumer name') from exc
+
+    def consumer_session(self, key, writer):
+        session = self.sessions.get(key)
+        if session is None or session.owner is not writer:
+            raise Rejected('connection does not hold the consumer session')
+        return session
+
+    def takeover(self, name, owner):
+        # Runs on the single writer, serialized with confirmations, so the
+        # reported position never trails a confirmation already made durable.
+        confirmed = self.journal.consumers_confirmed.get(name, 0)
+        self.sessions[name] = ConsumerSession(owner, confirmed)
+        return confirmed
+
+    def confirm(self, name, session, sequence):
+        # Runs on the single writer; the session identity check fences off
+        # any session displaced by a later takeover, even if still connected.
+        if self.sessions.get(name) is not session:
+            raise Rejected('consumer session has been superseded by a takeover')
+        if sequence > session.delivered:
+            raise Rejected('confirmation exceeds the delivered prefix')
+        return self.journal.confirm(name, sequence)
+
     async def dispatch(self, request, writer):
         op = request.get('op')
         if op == 'append':
@@ -125,6 +171,39 @@ class Service:
             return await self.write(self.journal.checkpoint)
         if op == 'status':
             return self.journal.status
+        if op == 'consume':
+            return await self.write(self.takeover, self.consumer_name(request), writer)
+        if op == 'confirm':
+            key = self.consumer_name(request)
+            sequence = request.get('sequence')
+            if type(sequence) is not int or sequence < 1:
+                raise Rejected('sequence must be a positive integer')
+            session = self.consumer_session(key, writer)
+            return await self.write(self.confirm, key, session, sequence)
+        if op == 'read':
+            key = self.consumer_name(request)
+            session = self.consumer_session(key, writer)
+            limit = request.get('limit')
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise Rejected('limit must be a positive integer')
+            boundary = self.journal.boundary
+            first = session.delivered + 1
+            if first <= boundary[0]:
+                transactions = self.journal.replay(boundary, first)
+                sent = 0
+                try:
+                    for seq, txid, records in transactions:
+                        if limit is not None and sent >= limit:
+                            break
+                        response = append_request(txid, records)
+                        del response['op']
+                        await self.send(writer, {'ok': True, 'type': 'transaction',
+                                                 'sequence': seq, **response})
+                        session.delivered = seq
+                        sent += 1
+                finally:
+                    transactions.close()
+            return {'ok': True, 'type': 'end', 'sequence': boundary[0]}
         if op == 'replay':
             boundary = self.journal.boundary
             first = request.get('from', 1)
@@ -175,4 +254,7 @@ class Service:
             pass
         finally:
             self.connections.discard(writer)
+            for key, session in list(self.sessions.items()):
+                if session.owner is writer:
+                    del self.sessions[key]
             writer.close()
